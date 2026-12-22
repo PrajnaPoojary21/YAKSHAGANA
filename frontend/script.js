@@ -504,7 +504,7 @@ window.addEventListener("DOMContentLoaded", () => {
   if (storyEl) {
 
     if (
-      matchStatus === "matched" &&
+      (matchStatus === "matched" || matchStatus === "sample_narrative") &&
       story
     ) {
 
@@ -529,10 +529,12 @@ window.addEventListener("DOMContentLoaded", () => {
           confidenceLine =
             `<p style="
               font-size:13px;
-              color:#16a34a;
+              color:${matchStatus === "sample_narrative" ? "#b45309" : "#16a34a"};
               margin:0 0 10px;
             ">
-              ✅ Match confidence: ${pct}%
+              ${matchStatus === "sample_narrative"
+                ? "ℹ️ No matching padya was found in the dataset for this recording (match confidence " + pct + "%). The narrative below is a SAMPLE from the dataset, not the story of this recording."
+                : "✅ Match confidence: " + pct + "%"}
             </p>`;
 
         }
