@@ -275,7 +275,7 @@ function displayStory(text) {
   if (!storyEl) return;
 
   storyEl.innerHTML =
-    `<p style="font-size:15px; line-height:1.8; margin:0;">
+    `<p style="font-size:15px; line-height:1.8; white-space:pre-line; margin:0;">
       ${escapeHtml(text)}
     </p>`;
 }
@@ -547,7 +547,7 @@ window.addEventListener("DOMContentLoaded", () => {
         confidenceLine +
         `<p style="
           font-size:15px;
-          line-height:1.8;
+          line-height:1.8; white-space:pre-line;
           margin:0;
         ">
           ${escapeHtml(originalKannadaStory)}
@@ -620,7 +620,7 @@ window.addEventListener("DOMContentLoaded", () => {
 
         <p style="
           font-size:15px;
-          line-height:1.8;
+          line-height:1.8; white-space:pre-line;
           margin:0;
         ">
           ${escapeHtml(story)}

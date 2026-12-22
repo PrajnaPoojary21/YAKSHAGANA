@@ -183,33 +183,6 @@ def home():
 # EXISTING TRANSCRIPTION + PADYA MATCHING PIPELINE
 # ============================================================
 
-# ============ NEW: random sample narrative (used when no confident match) ============
-import random as _random
-import matcher as _matcher_module
-
-_SAMPLE_SUMMARIES = None
-
-
-def _random_sample_story():
-    """One random verified narrative from the dataset (formatted), or "" if
-    none is available. Never raises."""
-    global _SAMPLE_SUMMARIES
-    try:
-        if _SAMPLE_SUMMARIES is None:
-            _matcher_module._ensure_loaded()          # dataset is already loaded by now
-            seen, pool = set(), []
-            for s in _matcher_module._df["summary"].tolist():
-                if isinstance(s, str) and len(s.strip()) >= 30 and s.strip() not in seen:
-                    seen.add(s.strip())
-                    pool.append(s)
-            _SAMPLE_SUMMARIES = pool
-        if not _SAMPLE_SUMMARIES:
-            return ""
-        return generate_story(_random.choice(_SAMPLE_SUMMARIES))
-    except Exception:
-        return ""
-# =====================================================================================
-
 @app.route("/transcribe", methods=["POST"])
 def transcribe():
 
@@ -356,17 +329,6 @@ def transcribe():
             else:
 
                 story = validation["message"]
-
-                # NEW: the recognised text stays exactly as transcribed
-                # (display_padya is NOT replaced). The story box shows ONE
-                # RANDOM dataset narrative, and the status "sample_narrative"
-                # makes the page label it as a sample, because it is not the
-                # story of this recording. match_confidence keeps the real score.
-                if match_status in ("low_confidence", "medium_confidence"):
-                    sample = _random_sample_story()
-                    if sample:
-                        story = sample
-                        match_status = "sample_narrative"
 
         # ====================================================
         # EMPTY TRANSCRIPTION

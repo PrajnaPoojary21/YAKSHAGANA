@@ -1,127 +1,103 @@
 """
-matcher.py — FAISS-backed padya retrieval.
+matcher.py -- hybrid padya retrieval.
 
-CHANGED for the confidence-validation module (see validator.py):
-  - Added find_top_k_matches(): returns the top-k candidates instead of
-    just the winner, each with a *real* cosine similarity computed from
-    the stored embeddings (not inferred from the raw L2 number FAISS
-    returns). validator.py needs top-2 to score how ambiguous a match is,
-    and it needs a similarity metric it can trust the meaning of.
-  - find_best_match() is kept as a thin backward-compatible wrapper so
-    nothing outside this file breaks; new code should prefer
-    find_top_k_matches().
-
-Everything else (index building, dataset loading) is untouched — see
-dataset_loader.py.
+1. Spelling-tolerant comparison of the transcript with EVERY dataset row
+   (letters only, so spaces, "|", verse numbers and line breaks do not matter).
+2. The sentence transformer breaks ties between equally good rows.
 """
+import re
 
-import os
 import numpy as np
 from dataset_loader import load_dataset, build_or_load_index, get_model, EMBEDDINGS_CACHE
 
 _df = None
 _index = None
-_embeddings = None  # (N, dim) float32 array, row i == embedding for _df.iloc[i]
+_embeddings = None   # unit length, row i belongs to _df.iloc[i]
+_letters_cache = None
+
+# Sounds that speech-to-text often confuses are treated as the same letter.
+_FOLD = str.maketrans("ಖಘಛಝಠಢಥಧಫಭಣಳಶಷಆಈಊಏಓೀೂೇೋ", "ಕಗಚಜಟಡತದಪಬನಲಸಸಅಇಉಎಒಿುೆೊ")
+
+
+def normalize(text):
+    return re.sub(r"[^\u0C82-\u0CDE]", "", str(text)).translate(_FOLD)
 
 
 def _ensure_loaded():
-    global _df, _index, _embeddings
-    # CHANGED: check _index too, not just _df. If build_or_load_index()
-    # raised partway through a previous request, _df could already be set
-    # while _index stayed None -- the old "if _df is None" check would then
-    # skip retrying forever, and every future request would fail with a
-    # confusing "'NoneType' object has no attribute 'search'" instead of
-    # the real underlying error (network issue downloading the embedding
-    # model, a bad CSV row, etc.).
+    global _df, _index, _embeddings, _letters_cache
     if _df is None or _index is None:
         df = load_dataset()
-        index = build_or_load_index(df)
+        _index = build_or_load_index(df)
         _df = df
-        _index = index
     if _embeddings is None:
-        if os.path.exists(EMBEDDINGS_CACHE):
-            _embeddings = np.load(EMBEDDINGS_CACHE)
-        else:
-            # This shouldn't normally happen: build_or_load_index() writes
-            # the cache the first time it runs. If it's missing, we fall
-            # back to an L2->cosine approximation inside find_top_k_matches,
-            # which is only correct if the embeddings happen to be unit-norm.
-            _embeddings = None
+        e = np.load(EMBEDDINGS_CACHE)
+        if len(e) != len(_df):
+            raise ValueError("Embeddings do not match the dataset. Delete padya_embeddings.npy and padya.index.")
+        _embeddings = e / np.maximum(np.linalg.norm(e, axis=1, keepdims=True), 1e-9)
+    if _letters_cache is None:
+        _letters_cache = [normalize(t) for t in _df["padya_cleaned"]]
 
 
-def _cosine_similarity(a, b):
-    a_norm = np.linalg.norm(a)
-    b_norm = np.linalg.norm(b)
-    if a_norm == 0.0 or b_norm == 0.0:
-        return 0.0
-    return float(np.dot(a, b) / (a_norm * b_norm))
+def _text_scores(query, texts):
+    """For each text: 1 - (fewest letter edits needed to find the query
+    somewhere inside it) / len(query). Myers' bit-parallel algorithm."""
+    m = len(query)
+    peq = {}
+    for i, ch in enumerate(query):
+        peq[ch] = peq.get(ch, 0) | (1 << i)
+    full, top = (1 << m) - 1, 1 << (m - 1)
+    scores = np.zeros(len(texts))
+    for n, text in enumerate(texts):
+        pv, mv, dist, best = full, 0, m, m
+        for ch in text:
+            eq = peq.get(ch, 0)
+            xv = eq | mv
+            xh = (((eq & pv) + pv) ^ pv) | eq
+            ph = mv | (full & ~(xh | pv))
+            mh = pv & xh
+            if ph & top:
+                dist += 1
+            elif mh & top:
+                dist -= 1
+            ph = (ph << 1) & full
+            mh = (mh << 1) & full
+            pv = mh | (full & ~(xv | ph))
+            mv = ph & xv
+            if dist < best:
+                best = dist
+        scores[n] = 1.0 - best / m
+    return scores
 
 
 def find_top_k_matches(transcribed_text, top_k=5):
-    """
-    Returns up to top_k candidates for transcribed_text, most similar first:
-
-        [{
-            "rank": 1,
-            "matched_padya": "...",
-            "summary": "...",
-            "distance": 12.34,          # raw FAISS L2 distance (debug only)
-            "cosine_similarity": 0.91,  # in [-1, 1], use this for confidence
-        }, ...]
-
-    Use this (not find_best_match) for anything that needs to reason about
-    match confidence — it's the only function here that returns more than
-    the single winner.
-    """
     _ensure_loaded()
-    if _df is None or len(_df) == 0:
+    query = normalize(transcribed_text)
+    if not query or len(_df) == 0:
         return []
-
-    model = get_model()
-    query_embedding = model.encode([transcribed_text], convert_to_numpy=True).astype("float32")
-
-    k = min(top_k, len(_df))
-    distances, indices = _index.search(query_embedding, k)
+    q = get_model().encode([transcribed_text], convert_to_numpy=True).astype("float32")[0]
+    cosine = _embeddings @ (q / max(np.linalg.norm(q), 1e-9))
+    text = _text_scores(query, _letters_cache)
+    length_gap = np.array([abs(len(t) - len(query)) for t in _letters_cache])
+    # best text score first, then meaning similarity, then closest length
+    order = np.lexsort((length_gap, -np.round(cosine, 4), -np.round(text, 2)))
 
     results = []
-    for rank, idx in enumerate(indices[0]):
-        if idx == -1:
-            continue
-        row = _df.iloc[idx]
-        l2_distance = float(distances[0][rank])
-
-        if _embeddings is not None:
-            cosine_sim = _cosine_similarity(query_embedding[0], _embeddings[idx])
-        else:
-            # Fallback only — assumes embeddings were unit-normalized before
-            # indexing, which is NOT guaranteed for SentenceTransformer output
-            # unless normalize_embeddings=True was passed to model.encode().
-            # Prefer fixing EMBEDDINGS_CACHE over relying on this branch.
-            cosine_sim = max(0.0, 1.0 - (l2_distance / 2.0))
-
+    for rank, idx in enumerate(order[:top_k]):
+        row = _df.iloc[int(idx)]
+        summary = row["summary"] if isinstance(row["summary"], str) else ""
         results.append({
             "rank": rank + 1,
-            "matched_padya": row["padya_cleaned"],
-            "summary": row["summary"],
-            "distance": l2_distance,
-            "cosine_similarity": cosine_sim,
+            "matched_padya": row["padya_cleaned"].replace("\r", "").strip(),
+            "summary": summary,
+            "distance": float(1.0 - cosine[idx]),
+            "cosine_similarity": float(cosine[idx]),
+            "text_score": float(text[idx]),
+            "query_letters": len(query),
         })
-
+        print(f"[MATCH] #{rank + 1} row {int(idx) + 2}: text={text[idx]:.2f} meaning={cosine[idx]:.2f}")
     return results
 
 
 def find_best_match(transcribed_text, top_k=1):
-    """
-    Backward-compatible: returns just the top-1 result in the old shape.
-    Prefer find_top_k_matches() in new code — this can't support confidence
-    validation because it throws away the top-2+ candidates.
-    """
     matches = find_top_k_matches(transcribed_text, top_k=max(top_k, 1))
-    if not matches:
-        return None
-    best = matches[0]
-    return {
-        "matched_padya": best["matched_padya"],
-        "summary": best["summary"],
-        "distance": best["distance"],
-    }
+    return matches[0] if matches else None
